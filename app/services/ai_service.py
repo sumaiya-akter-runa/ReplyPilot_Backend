@@ -159,40 +159,49 @@ def _provider_error(r) -> str:
         return r.text[:200]
 
 
-def _grok(system: str, prompt: str) -> dict:
-    if not settings.grok_api_key:
-        raise HTTPException(503, "AI is not configured (missing GROK_API_KEY)")
+def _chat_completions(name: str, url: str, api_key: str, model: str, system: str, prompt: str) -> dict:
+    """Call any OpenAI-compatible chat API (Groq, xAI Grok, ...) and return the JSON the model wrote."""
+    if not api_key:
+        raise HTTPException(503, f"AI is not configured (missing {name.upper()}_API_KEY)")
     body = {
-        "model": settings.grok_model,
+        "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
     }
-    headers = {"Authorization": f"Bearer {settings.grok_api_key}"}
+    headers = {"Authorization": f"Bearer {api_key}"}
     last_err = "unknown"
     for attempt in (1, 2):  # one retry for 429 / 5xx
         try:
-            r = httpx.post("https://api.x.ai/v1/chat/completions", json=body, headers=headers, timeout=55)
+            r = httpx.post(url, json=body, headers=headers, timeout=55)
             if r.status_code in (400, 401, 403, 404):
                 reason = _provider_error(r)
-                log.error("grok rejected the request (%s): %s", r.status_code, reason)
-                hint = ("Check GROK_API_KEY and credits." if r.status_code in (401, 403)
-                        else "Check GROK_MODEL.")
-                raise HTTPException(502, f"AI provider rejected the request ({r.status_code}). {hint} Provider says: {reason}")
+                log.error("%s rejected the request (%s): %s", name, r.status_code, reason)
+                raise HTTPException(502, f"AI provider rejected the request ({r.status_code}): {reason}")
             if r.status_code == 429 or r.status_code >= 500:
                 last_err = f"HTTP {r.status_code}: {r.text[:200]}"
-                log.warning("grok attempt %s failed: %s", attempt, last_err)
+                log.warning("%s attempt %s failed: %s", name, attempt, last_err)
                 continue
             r.raise_for_status()
             content = r.json()["choices"][0]["message"].get("content") or ""
             return _extract_json(content)
         except httpx.TimeoutException:
             # no retry: the app gives up after 60s anyway
-            log.error("grok call timed out after 55s")
+            log.error("%s call timed out after 55s", name)
             raise HTTPException(502, "AI took too long. Please try again.")
         except (httpx.HTTPError, KeyError, IndexError, TypeError, json.JSONDecodeError) as e:
             last_err = type(e).__name__
-            log.warning("grok attempt %s failed: %s", attempt, last_err)
-    log.error("grok call failed after retry: %s", last_err)
+            log.warning("%s attempt %s failed: %s", name, attempt, last_err)
+    log.error("%s call failed after retry: %s", name, last_err)
     raise HTTPException(502, "AI is busy right now. Please try again.")
+
+
+def _groq(system: str, prompt: str) -> dict:
+    return _chat_completions("groq", "https://api.groq.com/openai/v1/chat/completions",
+                             settings.groq_api_key, settings.groq_model, system, prompt)
+
+
+def _grok(system: str, prompt: str) -> dict:  # xAI Grok (different company from Groq)
+    return _chat_completions("grok", "https://api.x.ai/v1/chat/completions",
+                             settings.grok_api_key, settings.grok_model, system, prompt)
 
 
 # --- mock provider: deterministic, no key needed, used for demos and tests ---
@@ -255,6 +264,8 @@ def _mock_extract(ctx: dict, message: str) -> dict:
 
 
 def _run(task: str, system_prompt: str, prompt: str, mock_fn) -> dict:
+    if settings.ai_provider == "groq":
+        return _groq(system_prompt, prompt)
     if settings.ai_provider == "grok":
         return _grok(system_prompt, prompt)
     return mock_fn()
