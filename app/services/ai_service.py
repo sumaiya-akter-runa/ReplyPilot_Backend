@@ -140,24 +140,13 @@ def _prompt(task: str, ctx: dict, message: str, language: str, tone: str, extra:
 
 
 # ---------- providers ----------
-def _gemini(system: str, prompt: str) -> dict:
-    if not settings.gemini_api_key:
-        raise HTTPException(503, "AI is not configured (missing GEMINI_API_KEY)")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent"
-    body = {
-        "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
-    }
-    try:
-        r = httpx.post(url, json=body, headers={"x-goog-api-key": settings.gemini_api_key}, timeout=40)
-        r.raise_for_status()
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-        return json.loads(text)
-    except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError) as e:
-        log.warning("gemini call failed: %s", type(e).__name__)
-        raise HTTPException(502, "AI service failed. Please try again.")
+def _extract_json(text: str) -> dict:
+    """Models sometimes wrap JSON in ``` fences or add a sentence around it. Take the outermost {...}."""
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise json.JSONDecodeError("no JSON object", text, 0)
+    return json.loads(text[start:end + 1])
 
 
 def _grok(system: str, prompt: str) -> dict:
@@ -166,18 +155,34 @@ def _grok(system: str, prompt: str) -> dict:
     body = {
         "model": settings.grok_model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        "temperature": 0.4,
     }
-    try:
-        r = httpx.post("https://api.x.ai/v1/chat/completions", json=body,
-                       headers={"Authorization": f"Bearer {settings.grok_api_key}"}, timeout=40)
-        r.raise_for_status()
-        text = r.json()["choices"][0]["message"]["content"]
-        text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-        return json.loads(text)
-    except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError) as e:
-        log.warning("grok call failed: %s", type(e).__name__)
-        raise HTTPException(502, "AI service failed. Please try again.")
+    headers = {"Authorization": f"Bearer {settings.grok_api_key}"}
+    last_err = "unknown"
+    for attempt in (1, 2):  # one retry for 429 / 5xx
+        try:
+            r = httpx.post("https://api.x.ai/v1/chat/completions", json=body, headers=headers, timeout=55)
+            if r.status_code in (401, 403):
+                log.error("grok rejected the key (%s): %s", r.status_code, r.text[:300])
+                raise HTTPException(502, "AI provider rejected the API key. Check GROK_API_KEY and credits.")
+            if r.status_code in (400, 404):
+                log.error("grok bad request (%s): %s", r.status_code, r.text[:300])
+                raise HTTPException(502, "AI provider rejected the request. Check GROK_MODEL.")
+            if r.status_code == 429 or r.status_code >= 500:
+                last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+                log.warning("grok attempt %s failed: %s", attempt, last_err)
+                continue
+            r.raise_for_status()
+            content = r.json()["choices"][0]["message"].get("content") or ""
+            return _extract_json(content)
+        except httpx.TimeoutException:
+            # no retry: the app gives up after 60s anyway
+            log.error("grok call timed out after 55s")
+            raise HTTPException(502, "AI took too long. Please try again.")
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, json.JSONDecodeError) as e:
+            last_err = type(e).__name__
+            log.warning("grok attempt %s failed: %s", attempt, last_err)
+    log.error("grok call failed after retry: %s", last_err)
+    raise HTTPException(502, "AI is busy right now. Please try again.")
 
 
 # --- mock provider: deterministic, no key needed, used for demos and tests ---
@@ -240,8 +245,6 @@ def _mock_extract(ctx: dict, message: str) -> dict:
 
 
 def _run(task: str, system_prompt: str, prompt: str, mock_fn) -> dict:
-    if settings.ai_provider == "gemini":
-        return _gemini(system_prompt, prompt)
     if settings.ai_provider == "grok":
         return _grok(system_prompt, prompt)
     return mock_fn()
