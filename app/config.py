@@ -9,10 +9,10 @@ class Settings(BaseSettings):
     access_minutes: int = 60
     refresh_days: int = 14
 
-    # AI: "mock" works with no key, "gemini" or "grok" call the real API
+    # AI: "mock" works with no key, "groq" (or "grok" for xAI) calls the real API
     ai_provider: str = "mock"
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"  # check Google's current model list; override in .env
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"  # check console.groq.com for current model names
     grok_api_key: str = ""
     grok_model: str = "grok-4.7"  # check xAI's current model list; override in .env
 
