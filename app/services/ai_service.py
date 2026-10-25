@@ -149,6 +149,16 @@ def _extract_json(text: str) -> dict:
     return json.loads(text[start:end + 1])
 
 
+def _provider_error(r) -> str:
+    """Short, safe reason text from the provider's error body (never contains our key)."""
+    try:
+        e = r.json().get("error", r.json())
+        msg = e.get("message") if isinstance(e, dict) else str(e)
+        return (msg or r.text)[:200]
+    except Exception:
+        return r.text[:200]
+
+
 def _grok(system: str, prompt: str) -> dict:
     if not settings.grok_api_key:
         raise HTTPException(503, "AI is not configured (missing GROK_API_KEY)")
@@ -161,12 +171,12 @@ def _grok(system: str, prompt: str) -> dict:
     for attempt in (1, 2):  # one retry for 429 / 5xx
         try:
             r = httpx.post("https://api.x.ai/v1/chat/completions", json=body, headers=headers, timeout=55)
-            if r.status_code in (401, 403):
-                log.error("grok rejected the key (%s): %s", r.status_code, r.text[:300])
-                raise HTTPException(502, "AI provider rejected the API key. Check GROK_API_KEY and credits.")
-            if r.status_code in (400, 404):
-                log.error("grok bad request (%s): %s", r.status_code, r.text[:300])
-                raise HTTPException(502, "AI provider rejected the request. Check GROK_MODEL.")
+            if r.status_code in (400, 401, 403, 404):
+                reason = _provider_error(r)
+                log.error("grok rejected the request (%s): %s", r.status_code, reason)
+                hint = ("Check GROK_API_KEY and credits." if r.status_code in (401, 403)
+                        else "Check GROK_MODEL.")
+                raise HTTPException(502, f"AI provider rejected the request ({r.status_code}). {hint} Provider says: {reason}")
             if r.status_code == 429 or r.status_code >= 500:
                 last_err = f"HTTP {r.status_code}: {r.text[:200]}"
                 log.warning("grok attempt %s failed: %s", attempt, last_err)
