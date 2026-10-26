@@ -368,3 +368,10 @@ class DashboardOut(BaseModel):
     pending_orders: int
     low_stock_count: int
     usage: UsageInfo
+    # This week / this month (the "today" fields above are kept so older app versions keep working)
+    new_leads_week: int = 0
+    orders_week: int = 0
+    revenue_week: Money = Decimal(0)
+    new_leads_month: int = 0
+    orders_month: int = 0
+    revenue_month: Money = Decimal(0)
